@@ -15,25 +15,22 @@ export type WorkspaceSnapshot = {
 }
 
 let snapshot: WorkspaceSnapshot | null = null
-let lastFetchedPath: string | null = null
+let lastFetchedAt = 0
 
 export const getWorkspaceSnapshot = () => snapshot
 
 export const setWorkspaceSnapshot = (next: WorkspaceSnapshot | null) => {
   snapshot = next
-  if (!next) lastFetchedPath = null
+  if (!next) lastFetchedAt = 0
 }
 
-export const shouldFetchWorkspace = (pathname: string, force = false) => {
-  if (!force && lastFetchedPath === pathname) return false
-  lastFetchedPath = pathname
-  return true
+export const markWorkspaceFetched = (_pathname?: string) => {
+  lastFetchedAt = Date.now()
 }
 
-export const markWorkspaceFetched = (pathname: string) => {
-  lastFetchedPath = pathname
-}
+export const workspaceFetchedRecently = (maxAgeMs = 20000) =>
+  lastFetchedAt > 0 && Date.now() - lastFetchedAt < maxAgeMs
 
 export const clearWorkspaceFetchMark = () => {
-  lastFetchedPath = null
+  lastFetchedAt = 0
 }

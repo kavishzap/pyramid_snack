@@ -132,6 +132,12 @@ CREATE TABLE order_line_addons (
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE INDEX idx_orders_tenant_date ON orders(tenant_id, order_date DESC, created_at DESC);
+CREATE INDEX idx_order_lines_tenant_order ON order_lines(tenant_id, order_id, sort_order);
+CREATE INDEX idx_order_lines_order ON order_lines(order_id);
+CREATE INDEX idx_order_line_addons_tenant_line ON order_line_addons(tenant_id, order_line_id);
+CREATE INDEX idx_order_line_addons_line ON order_line_addons(order_line_id);
+
 CREATE TABLE expense_categories (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id       UUID REFERENCES tenants(id) ON DELETE CASCADE,
@@ -175,6 +181,10 @@ CREATE TABLE expense_lines (
   sort_order      INT NOT NULL DEFAULT 0,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX idx_expenses_tenant_date ON expenses(tenant_id, expense_date DESC);
+CREATE INDEX idx_expense_lines_tenant_expense ON expense_lines(tenant_id, expense_id, sort_order);
+CREATE INDEX idx_expense_lines_expense ON expense_lines(expense_id);
 
 INSERT INTO expense_categories (tenant_id, name, bucket)
 VALUES

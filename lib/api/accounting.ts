@@ -56,9 +56,8 @@ function numbered(prefix: string, values: string[]) {
   return `${prefix}-${String(max + 1).padStart(4, '0')}`
 }
 
-export async function fetchAccounts(tenantId: string): Promise<GlAccount[]> {
+async function readAccounts(tenantId: string): Promise<GlAccount[]> {
   const supabase = getSupabase()
-  await supabase.rpc('seed_chart_of_accounts', { p_tenant_id: tenantId })
   const withDescription = await supabase
     .from('gl_accounts')
     .select('id, code, name, account_type, is_control, is_system, description')
@@ -75,6 +74,14 @@ export async function fetchAccounts(tenantId: string): Promise<GlAccount[]> {
     .order('code')
   if (error) throw withDescription.error
   return (data || []).map(mapAccount)
+}
+
+export async function fetchAccounts(tenantId: string): Promise<GlAccount[]> {
+  const existing = await readAccounts(tenantId)
+  if (existing.length) return existing
+  const supabase = getSupabase()
+  await supabase.rpc('seed_chart_of_accounts', { p_tenant_id: tenantId })
+  return readAccounts(tenantId)
 }
 
 export async function saveAccount(tenantId: string, account: GlAccount): Promise<GlAccount> {
@@ -317,29 +324,34 @@ export async function fetchPayments(tenantId: string): Promise<SupplierPayment[]
 }
 
 export async function loadBooks(tenantId: string): Promise<AccountingBooks> {
-  const supabase = getSupabase()
-  const accounts = await fetchAccounts(tenantId)
-  const [journals, suppliers, purchases, receipts, payments, tenant] = await Promise.all([
-    fetchJournals(tenantId, accounts),
+  const [accounts, suppliers, purchases, receipts, payments] = await Promise.all([
+    fetchAccounts(tenantId),
     fetchSuppliers(tenantId),
     fetchPurchases(tenantId),
     fetchReceipts(tenantId),
     fetchPayments(tenantId),
-    supabase.from('tenants').select('vat_registered').eq('id', tenantId).single(),
   ])
-  const vatOn = Boolean(tenant.data?.vat_registered)
-  const books: AccountingBooks = { accounts, journals, suppliers, purchases, receipts, payments }
+  const journals = await fetchJournals(tenantId, accounts)
+  return { accounts, journals, suppliers, purchases, receipts, payments }
+}
+
+export async function repairPurchaseJournals(
+  tenantId: string,
+  books: AccountingBooks,
+  vatRegistered: boolean,
+): Promise<AccountingBooks> {
   let repaired = false
-  for (const purchase of purchases) {
+  const journals = books.journals
+  for (const purchase of books.purchases) {
     const existing = journals.find(item => item.source === 'purchase' && item.sourceRef === purchase.id)
     if (existing && existing.lines.length && journalTotals(existing).debit > 0) continue
-    const draft = buildPurchaseJournal(accounts, purchase, vatOn)
+    const draft = buildPurchaseJournal(books.accounts, purchase, vatRegistered)
     if (!draft) continue
     await saveJournal(tenantId, draft, journals.map(item => item.number))
     repaired = true
   }
   if (!repaired) return books
-  return { ...books, journals: await fetchJournals(tenantId, accounts) }
+  return { ...books, journals: await fetchJournals(tenantId, books.accounts) }
 }
 
 export async function deleteAutoJournal(tenantId: string, source: JournalEntry['source'], sourceRef: string) {
@@ -397,35 +409,74 @@ export async function deleteManualJournal(tenantId: string, id: string) {
   if (error) throw error
 }
 
-const moneyKey = (amount: number) => (Math.round((Number(amount) || 0) * 100) / 100).toFixed(2)
+const saleJournalSourceRefs = (orderId: string, dbId?: string | null) => {
+  const refs = new Set<string>()
+  const raw = String(orderId || '').trim()
+  const uuid = String(dbId || '').trim()
+  if (raw) refs.add(raw)
+  if (uuid) refs.add(uuid)
+  const numeric = raw.replace(/^ord-/i, '').replace(/^#/, '')
+  if (numeric) {
+    refs.add(numeric)
+    refs.add(`ORD-${numeric}`)
+    refs.add(`#${numeric}`)
+  }
+  return refs
+}
 
-const saleSignature = (entry: { date: string; lines: Array<{ accountCode: string; debit: number; credit: number }> }) => {
-  const lines = entry.lines
-    .map(line => `${line.accountCode}:${moneyKey(line.debit)}:${moneyKey(line.credit)}`)
-    .sort()
-    .join('|')
-  return `${entry.date.slice(0, 10)}|${lines}`
+const journalsForSaleOrder = (journals: JournalEntry[], order: Order) => {
+  const refs = saleJournalSourceRefs(order.id, (order as Order & { _dbId?: string })._dbId)
+  return journals.filter(journal => refs.has(journal.sourceRef))
+}
+
+async function deleteJournalIds(tenantId: string, ids: string[]) {
+  if (!ids.length) return
+  const supabase = getSupabase()
+  for (let index = 0; index < ids.length; index += 80) {
+    const { error } = await supabase
+      .from('journal_entries')
+      .delete()
+      .eq('tenant_id', tenantId)
+      .in('id', ids.slice(index, index + 80))
+    if (error) throw error
+  }
 }
 
 export async function syncSaleJournals(tenantId: string, books: AccountingBooks, orders: Order[], vatRegistered: boolean): Promise<AccountingBooks> {
-  const expected = orders.flatMap(order => {
-    const draft = buildSaleJournal(books.accounts, order, vatRegistered)
-    return draft ? [draft] : []
-  })
   const existing = books.journals.filter(journal => journal.source === 'sale')
-  const byRef = new Map(existing.map(journal => [journal.sourceRef, journal]))
-  const unchanged = existing.length === expected.length && expected.every(draft => {
-    const current = byRef.get(draft.sourceRef)
-    return Boolean(current && saleSignature(current) === saleSignature(draft))
-  })
-  if (unchanged) return books
+  const claimed = new Set<string>()
+  const missing: Array<Omit<JournalEntry, 'id' | 'number'>> = []
+  const duplicateIds: string[] = []
+
+  for (const order of orders) {
+    const matches = journalsForSaleOrder(existing, order)
+    const draft = buildSaleJournal(books.accounts, order, vatRegistered)
+    if (!draft) {
+      for (const journal of matches) duplicateIds.push(journal.id)
+      continue
+    }
+    if (!matches.length) {
+      missing.push(draft)
+      continue
+    }
+    const preferred = matches.find(journal => /^ORD-/i.test(journal.sourceRef)) || matches[0]
+    claimed.add(preferred.id)
+    for (const journal of matches) {
+      if (journal.id !== preferred.id) duplicateIds.push(journal.id)
+    }
+  }
+
+  const staleIds = existing.filter(journal => !claimed.has(journal.id)).map(journal => journal.id)
+  const deleteIds = [...new Set([...staleIds, ...duplicateIds])]
+  if (!deleteIds.length && !missing.length) return books
+
+  await deleteJournalIds(tenantId, deleteIds)
 
   const supabase = getSupabase()
-  const { error: deleteError } = await supabase.from('journal_entries').delete().eq('tenant_id', tenantId).eq('source', 'sale')
-  if (deleteError) throw deleteError
-
-  const numbers = books.journals.filter(journal => journal.source !== 'sale').map(journal => journal.number)
-  const drafts = expected.map(draft => {
+  const numbers = books.journals
+    .filter(journal => journal.source !== 'sale' || claimed.has(journal.id))
+    .map(journal => journal.number)
+  const drafts = missing.map(draft => {
     const number = nextJournalNumber(numbers.map(value => ({ number: value }) as JournalEntry))
     numbers.push(number)
     return { ...draft, number }
@@ -471,7 +522,9 @@ export async function syncSaleJournals(tenantId: string, books: AccountingBooks,
 }
 
 export async function postSaleJournal(tenantId: string, accounts: GlAccount[], journals: JournalEntry[], order: Order, vatRegistered: boolean) {
-  await deleteAutoJournal(tenantId, 'sale', order.id)
+  const refs = saleJournalSourceRefs(order.id, (order as Order & { _dbId?: string })._dbId)
+  const existingIds = journals.filter(journal => journal.source === 'sale' && refs.has(journal.sourceRef)).map(journal => journal.id)
+  await deleteJournalIds(tenantId, existingIds)
   const draft = buildSaleJournal(accounts, order, vatRegistered)
   if (!draft) return
   await saveJournal(tenantId, draft, journals.map(item => item.number))

@@ -51,7 +51,16 @@ import {
   getWorkspaceSnapshot,
   markWorkspaceFetched,
   setWorkspaceSnapshot,
+  workspaceFetchedRecently,
 } from '@/lib/workspace-cache'
+
+const errorMessage = (err: unknown, fallback: string) => {
+  if (err instanceof Error && err.message) return err.message
+  if (err && typeof err === 'object' && 'message' in err && typeof (err as { message: unknown }).message === 'string') {
+    return (err as { message: string }).message
+  }
+  return fallback
+}
 
 const expenseCategories = [
   'Produce',
@@ -583,10 +592,23 @@ function FormActions({ close, onDelete }: { close: () => void; onDelete?: () => 
   )
 }
 
-function Login({ onLogin }: { onLogin: (email: string, password: string) => Promise<void> }) {
-  const [error, setError] = useState('')
-  const [showPassword, setShowPassword] = useState(false)
-  const [busy, setBusy] = useState(false)
+function WorkspaceLoader({
+  title = 'Loading your updated data',
+  detail = 'Bringing in the latest orders, menu, and restaurant details.',
+}: {
+  title?: string
+  detail?: string
+}) {
+  return (
+    <div className="workspace-loader" role="status" aria-live="polite" aria-busy="true">
+      <span className="workspace-spinner" aria-hidden="true" />
+      <h2>{title}</h2>
+      <p>{detail}</p>
+    </div>
+  )
+}
+
+function LoginShell({ children }: { children: React.ReactNode }) {
   return (
     <main className="login-page">
       <section className="login-hero" aria-label="Pyramid Snack">
@@ -603,18 +625,34 @@ function Login({ onLogin }: { onLogin: (email: string, password: string) => Prom
           <p className="login-tagline">Fresh service, clear numbers — the back office for every rush.</p>
         </div>
       </section>
-
       <section className="login-panel">
         <div className="login-form-wrap">
-          <div className="login-mobile-brand">
-            <span className="login-mark small" aria-hidden="true">
-              <svg viewBox="0 0 48 48" width="22" height="22" fill="none">
-                <path d="M24 6L42 40H6L24 6Z" stroke="currentColor" strokeWidth="2.5" strokeLinejoin="round" />
-                <path d="M24 18L33 36H15L24 18Z" fill="currentColor" opacity=".85" />
-              </svg>
-            </span>
-            <strong>Pyramid Snack</strong>
-          </div>
+          {children}
+        </div>
+      </section>
+    </main>
+  )
+}
+
+function Login({ onLogin }: { onLogin: (email: string, password: string) => Promise<void> }) {
+  const [error, setError] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [busy, setBusy] = useState(false)
+  return (
+    <LoginShell>
+      <div className="login-mobile-brand">
+        <span className="login-mark small" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="22" height="22" fill="none">
+            <path d="M24 6L42 40H6L24 6Z" stroke="currentColor" strokeWidth="2.5" strokeLinejoin="round" />
+            <path d="M24 18L33 36H15L24 18Z" fill="currentColor" opacity=".85" />
+          </svg>
+        </span>
+        <strong>Pyramid Snack</strong>
+      </div>
+      {busy ? (
+        <WorkspaceLoader />
+      ) : (
+        <>
           <p className="login-panel-kicker">Staff sign-in</p>
           <h2>Enter the back office</h2>
           <p className="login-panel-copy">
@@ -664,13 +702,13 @@ function Login({ onLogin }: { onLogin: (email: string, password: string) => Prom
             </label>
             {error && <p className="form-error">{error}</p>}
             <Button type="submit" className="full-button">
-              {busy ? 'Signing in…' : 'Sign in'} <ChevronRight size={17} />
+              Sign in <ChevronRight size={17} />
             </Button>
           </form>
           <p className="login-foot">Pyramid Snack · Mauritius</p>
-        </div>
-      </section>
-    </main>
+        </>
+      )}
+    </LoginShell>
   )
 }
 
@@ -3580,7 +3618,9 @@ export default function BackOfficeApp({ children }: { children?: React.ReactNode
   const [categories, setCategories] = useState(() => cached?.categories ?? seedCategories)
   const [company, setCompany] = useState(() => cached?.company ?? seedCompany)
   const [books, setBooks] = useState<AccountingBooks>(() => cached?.books ?? emptyBooks())
-  const loadRemoteRef = useRef<(userId: string) => Promise<void>>(async () => {})
+  const loadRemoteRef = useRef<(userId: string, waitForBooks?: boolean) => Promise<void>>(async () => {})
+  const loadInFlight = useRef<Promise<void> | null>(null)
+  const booksEpoch = useRef(0)
 
   const toast = (message: string) => {
     setToastMessage(message)
@@ -3663,31 +3703,54 @@ export default function BackOfficeApp({ children }: { children?: React.ReactNode
     }
   }
 
-  const loadRemote = async (userId: string) => {
-    const workspace = await api.loadWorkspace(userId)
-    setTenantId(workspace.tenantId)
-    setCompany(workspace.company)
-    setCategories(workspace.categories)
-    setMenu(workspace.menu)
-    setTables(workspace.tables)
-    setOrders(workspace.orders)
-    setExpenses(workspace.expenses)
-    setExpenseCategoryMap(workspace.expenseCategories)
+  const loadBooksRemote = async (tenantId: string, orders: Order[], vatRegistered: boolean) => {
+    const epoch = ++booksEpoch.current
     try {
-      const books = await booksApi.loadBooks(workspace.tenantId)
+      let nextBooks = await booksApi.loadBooks(tenantId)
+      if (epoch !== booksEpoch.current) return
+      setBooks(nextBooks)
       try {
-        setBooks(await booksApi.syncSaleJournals(workspace.tenantId, books, workspace.orders, workspace.company.vatRegistered))
+        nextBooks = await booksApi.repairPurchaseJournals(tenantId, nextBooks, vatRegistered)
+        if (epoch !== booksEpoch.current) return
+        nextBooks = await booksApi.syncSaleJournals(tenantId, nextBooks, orders, vatRegistered)
+        if (epoch !== booksEpoch.current) return
+        setBooks(nextBooks)
       } catch (err) {
         console.error(err)
-        setBooks(books)
-        toast(err instanceof Error ? err.message : 'Could not update the sales ledger')
+        toast(errorMessage(err, 'Could not update the sales ledger'))
       }
     } catch (err) {
       console.error(err)
+      if (epoch !== booksEpoch.current) return
       setBooks(emptyBooks())
-      toast('Accounting is not installed yet. Run supabase/04-accounting.sql in Supabase.')
+      toast(errorMessage(err, 'Accounting is not installed yet. Run supabase/04-accounting.sql in Supabase.'))
     }
-    markWorkspaceFetched(pathname)
+  }
+
+  const loadRemote = async (userId: string, waitForBooks = false) => {
+    if (loadInFlight.current) {
+      await loadInFlight.current
+      if (!waitForBooks) return
+    }
+    const run = (async () => {
+      const workspace = await api.loadWorkspace(userId)
+      setTenantId(workspace.tenantId)
+      setCompany(workspace.company)
+      setCategories(workspace.categories)
+      setMenu(workspace.menu)
+      setTables(workspace.tables)
+      setOrders(workspace.orders)
+      setExpenses(workspace.expenses)
+      setExpenseCategoryMap(workspace.expenseCategories)
+      markWorkspaceFetched(pathname)
+      const booksTask = loadBooksRemote(workspace.tenantId, workspace.orders, workspace.company.vatRegistered)
+      if (waitForBooks) await booksTask
+      else void booksTask
+    })()
+    loadInFlight.current = run.finally(() => {
+      loadInFlight.current = null
+    })
+    return loadInFlight.current
   }
 
   loadRemoteRef.current = loadRemote
@@ -3696,7 +3759,7 @@ export default function BackOfficeApp({ children }: { children?: React.ReactNode
     if (!isSupabaseConfigured) return
     try {
       const session = await api.getSession()
-      if (session?.user) await loadRemoteRef.current(session.user.id)
+      if (session?.user) await loadRemoteRef.current(session.user.id, true)
     } catch (err) {
       console.error(err)
     }
@@ -3786,7 +3849,7 @@ export default function BackOfficeApp({ children }: { children?: React.ReactNode
         }
       } catch (err) {
         console.error(err)
-        toast(err instanceof Error ? err.message : 'Failed to restore session')
+        toast(errorMessage(err, 'Failed to restore session'))
       } finally {
         if (alive) setBooting(false)
       }
@@ -3795,24 +3858,10 @@ export default function BackOfficeApp({ children }: { children?: React.ReactNode
   }, [])
 
   useEffect(() => {
-    if (!auth || booting || !isSupabaseConfigured) return
-    let alive = true
-    ;(async () => {
-      try {
-        const session = await api.getSession()
-        if (!alive || !session?.user) return
-        await loadRemoteRef.current(session.user.id)
-      } catch (err) {
-        console.error(err)
-      }
-    })()
-    return () => { alive = false }
-  }, [pathname, auth, booting])
-
-  useEffect(() => {
     if (!auth || !isSupabaseConfigured) return
     const refresh = () => {
       if (document.visibilityState === 'hidden') return
+      if (workspaceFetchedRecently()) return
       clearWorkspaceFetchMark()
       void api.getSession().then(session => {
         if (session?.user) return loadRemoteRef.current(session.user.id)
@@ -3879,7 +3928,11 @@ export default function BackOfficeApp({ children }: { children?: React.ReactNode
   }
 
   if (booting) {
-    return <main className="login-page" style={{ placeItems: 'center', display: 'grid' }}><p className="muted">Loading workspace…</p></main>
+    return (
+      <LoginShell>
+        <WorkspaceLoader />
+      </LoginShell>
+    )
   }
 
   if (!auth) return <Login onLogin={handleLogin} />

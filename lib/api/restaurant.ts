@@ -150,7 +150,21 @@ const MENU_ITEM_SELECT = '*, category:categories!category_id(name), menu_item_ta
 
 function throwQueryError(error: { message?: string } | null) {
   if (!error) return
-  throw new Error(error.message || 'Could not load menu items')
+  throw new Error(error.message || 'Could not load data')
+}
+
+async function fetchAllRows<T>(
+  load: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message?: string } | null }>,
+): Promise<T[]> {
+  const size = 1000
+  const rows: T[] = []
+  for (let from = 0; ; from += size) {
+    const { data, error } = await load(from, from + size - 1)
+    throwQueryError(error)
+    const page = data ?? []
+    rows.push(...page)
+    if (page.length < size) return rows
+  }
 }
 
 function mapMenuItem(row: Record<string, unknown>, fallbackCategory = ''): MenuItem {
@@ -294,34 +308,68 @@ export async function deleteTable(tenantId: string, id: string) {
 
 export async function fetchOrders(tenantId: string): Promise<Order[]> {
   const supabase = getSupabase()
-  const { data, error } = await supabase
-    .from('orders')
-    .select('*, order_lines(*, order_line_addons(*))')
-    .eq('tenant_id', tenantId)
-    .order('order_date', { ascending: false })
-    .order('created_at', { ascending: false })
-  if (error) throw error
+  const [orderRows, lineRows, addOnRows] = await Promise.all([
+    fetchAllRows<Record<string, unknown>>(async (from, to) => {
+      const { data, error } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('order_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .range(from, to)
+      return { data: (data || []) as Record<string, unknown>[], error }
+    }),
+    fetchAllRows<Record<string, unknown>>(async (from, to) => {
+      const { data, error } = await supabase
+        .from('order_lines')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('order_id', { ascending: true })
+        .order('sort_order', { ascending: true })
+        .range(from, to)
+      return { data: (data || []) as Record<string, unknown>[], error }
+    }),
+    fetchAllRows<Record<string, unknown>>(async (from, to) => {
+      const { data, error } = await supabase
+        .from('order_line_addons')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('order_line_id', { ascending: true })
+        .range(from, to)
+      return { data: (data || []) as Record<string, unknown>[], error }
+    }),
+  ])
 
-  return (data || []).map((row: Record<string, unknown>) => {
-    const linesRaw = Array.isArray(row.order_lines) ? row.order_lines as Array<Record<string, unknown>> : []
-    const lines: OrderLine[] = linesRaw
-      .sort((a, b) => Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0))
-      .map(line => {
-        const addOnsRaw = Array.isArray(line.order_line_addons) ? line.order_line_addons as Array<Record<string, unknown>> : []
-        return {
-          id: String(line.id),
-          menuItemId: line.menu_item_id ? String(line.menu_item_id) : null,
-          name: String(line.name ?? ''),
-          qty: Number(line.qty ?? 1),
-          unitPrice: Number(line.unit_price ?? 0),
-          addOns: addOnsRaw.map(a => ({
-            id: String(a.id),
-            name: String(a.name ?? ''),
-            price: Number(a.price ?? 0),
-            menuItemId: a.menu_item_id ? String(a.menu_item_id) : null,
-          })),
-        }
-      })
+  const addOnsByLine = new Map<string, OrderLine['addOns']>()
+  for (const addOn of addOnRows) {
+    const lineId = String(addOn.order_line_id ?? '')
+    const list = addOnsByLine.get(lineId) || []
+    list.push({
+      id: String(addOn.id),
+      name: String(addOn.name ?? ''),
+      price: Number(addOn.price ?? 0),
+      menuItemId: addOn.menu_item_id ? String(addOn.menu_item_id) : null,
+    })
+    addOnsByLine.set(lineId, list)
+  }
+
+  const linesByOrder = new Map<string, OrderLine[]>()
+  for (const line of lineRows) {
+    const orderId = String(line.order_id ?? '')
+    const list = linesByOrder.get(orderId) || []
+    list.push({
+      id: String(line.id),
+      menuItemId: line.menu_item_id ? String(line.menu_item_id) : null,
+      name: String(line.name ?? ''),
+      qty: Number(line.qty ?? 1),
+      unitPrice: Number(line.unit_price ?? 0),
+      addOns: addOnsByLine.get(String(line.id)) || [],
+    })
+    linesByOrder.set(orderId, list)
+  }
+
+  return orderRows.map(row => {
+    const lines = linesByOrder.get(String(row.id)) || []
     const time = String(row.order_time ?? '').slice(0, 5)
     const discount = Number(row.discount_amount ?? 0)
     const total = Number(row.total_amount ?? 0)
@@ -460,16 +508,43 @@ export async function fetchExpenseCategoryMap(tenantId: string) {
 
 export async function fetchExpenses(tenantId: string): Promise<Expense[]> {
   const supabase = getSupabase()
-  const { data, error } = await supabase
-    .from('expenses')
-    .select('*, expense_categories(name), expense_lines(*)')
-    .eq('tenant_id', tenantId)
-    .order('expense_date', { ascending: false })
-  if (error) throw error
+  const [expenseRows, lineRows] = await Promise.all([
+    fetchAllRows<Record<string, unknown>>(async (from, to) => {
+      const { data, error } = await supabase
+        .from('expenses')
+        .select('*, expense_categories(name)')
+        .eq('tenant_id', tenantId)
+        .order('expense_date', { ascending: false })
+        .range(from, to)
+      return { data: (data || []) as Record<string, unknown>[], error }
+    }),
+    fetchAllRows<Record<string, unknown>>(async (from, to) => {
+      const { data, error } = await supabase
+        .from('expense_lines')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('expense_id', { ascending: true })
+        .order('sort_order', { ascending: true })
+        .range(from, to)
+      return { data: (data || []) as Record<string, unknown>[], error }
+    }),
+  ])
 
-  return (data || []).map((row: Record<string, unknown>) => {
+  const linesByExpense = new Map<string, Expense['lines']>()
+  for (const line of lineRows) {
+    const expenseId = String(line.expense_id ?? '')
+    const list = linesByExpense.get(expenseId) || []
+    list.push({
+      id: String(line.id),
+      description: String(line.description ?? ''),
+      qty: Number(line.qty ?? 1),
+      amount: Number(line.unit_amount ?? 0),
+    })
+    linesByExpense.set(expenseId, list)
+  }
+
+  return expenseRows.map(row => {
     const cat = row.expense_categories as { name?: string } | null
-    const linesRaw = Array.isArray(row.expense_lines) ? row.expense_lines as Array<Record<string, unknown>> : []
     return {
       id: String(row.id),
       date: String(row.expense_date ?? ''),
@@ -478,14 +553,7 @@ export async function fetchExpenses(tenantId: string): Promise<Expense[]> {
       vatInclusive: row.vat_inclusive !== false,
       vatClaimable: row.vat_claimable !== false,
       paymentMethod: row.payment_method === 'bank' ? 'bank' : 'cash',
-      lines: linesRaw
-        .sort((a, b) => Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0))
-        .map(line => ({
-          id: String(line.id),
-          description: String(line.description ?? ''),
-          qty: Number(line.qty ?? 1),
-          amount: Number(line.unit_amount ?? 0),
-        })),
+      lines: linesByExpense.get(String(row.id)) || [],
     }
   })
 }

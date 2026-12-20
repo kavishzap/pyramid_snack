@@ -81,6 +81,8 @@ CREATE TABLE IF NOT EXISTS journal_lines (
 
 CREATE INDEX IF NOT EXISTS idx_journal_lines_journal ON journal_lines(journal_id);
 CREATE INDEX IF NOT EXISTS idx_journal_lines_account ON journal_lines(tenant_id, account_id);
+CREATE INDEX IF NOT EXISTS idx_journal_entries_tenant_source ON journal_entries(tenant_id, source);
+CREATE INDEX IF NOT EXISTS idx_journal_lines_tenant ON journal_lines(tenant_id, journal_id, sort_order);
 
 -- ---------------------------------------------------------------------------
 -- Purchases of goods (supplier invoices → purchases + trade payables)

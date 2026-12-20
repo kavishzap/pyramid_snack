@@ -212,6 +212,40 @@ button { cursor: pointer; }
   color:var(--muted-foreground);
   font-size:12px;
 }
+.workspace-loader{
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  text-align:center;
+  padding:28px 8px 12px;
+  animation:login-fade .35s ease both;
+}
+.workspace-spinner{
+  width:46px;
+  height:46px;
+  border-radius:50%;
+  border:3px solid color-mix(in oklab, var(--primary) 16%, white);
+  border-top-color:var(--primary);
+  animation:workspace-spin .75s linear infinite;
+  margin-bottom:22px;
+}
+.workspace-loader h2{
+  margin:0;
+  font-family:var(--font-display);
+  font-size:clamp(1.45rem,2.2vw,1.85rem);
+  letter-spacing:-.03em;
+  color:var(--foreground);
+}
+.workspace-loader p{
+  margin:10px 0 0;
+  max-width:18rem;
+  color:var(--muted-foreground);
+  font-size:14px;
+  line-height:1.55;
+}
+@keyframes workspace-spin{
+  to{transform:rotate(360deg)}
+}
 @keyframes login-rise{
   from{opacity:0; transform:translateY(14px)}
   to{opacity:1; transform:none}
@@ -237,7 +271,8 @@ button { cursor: pointer; }
   .login-mobile-brand{display:flex}
 }
 @media (prefers-reduced-motion:reduce){
-  .login-hero-media,.login-hero-content,.login-mark,.login-brand,.login-tagline,.login-panel{animation:none}
+  .login-hero-media,.login-hero-content,.login-mark,.login-brand,.login-tagline,.login-panel,.workspace-loader,.workspace-spinner{animation:none}
+  .workspace-spinner{border-top-color:var(--primary); opacity:.85}
 }
 
 .coeff-preview{display:flex;align-items:baseline;gap:10px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--secondary)}.coeff-preview strong{font:700 18px Georgia,serif;margin-right:auto}
