@@ -8,7 +8,12 @@ import {
   type Order,
   type OrderLine,
   isAddOnCategory,
-  orderLineAmount,
+  baseUnitPriceFromStoredLine,
+  isCancelledOrderLine,
+  billableOrderLines,
+  normalizeLoadedOrderLines,
+  orderLineGrossAmount,
+  orderLineStatusFromDb,
   settleOrderAmounts,
   orderStatusFromDb,
   orderStatusToDb,
@@ -357,25 +362,33 @@ export async function fetchOrders(tenantId: string): Promise<Order[]> {
   for (const line of lineRows) {
     const orderId = String(line.order_id ?? '')
     const list = linesByOrder.get(orderId) || []
+    const addOns = addOnsByLine.get(String(line.id)) || []
+    const qty = Number(line.qty ?? 1)
     list.push({
       id: String(line.id),
       menuItemId: line.menu_item_id ? String(line.menu_item_id) : null,
       name: String(line.name ?? ''),
-      qty: Number(line.qty ?? 1),
-      unitPrice: Number(line.unit_price ?? 0),
-      addOns: addOnsByLine.get(String(line.id)) || [],
+      qty,
+      unitPrice: baseUnitPriceFromStoredLine({
+        unitPrice: Number(line.unit_price ?? 0),
+        qty,
+        addOns,
+        lineTotal: line.line_total == null ? null : Number(line.line_total),
+      }),
+      addOns,
+      status: orderLineStatusFromDb(line.status),
     })
     linesByOrder.set(orderId, list)
   }
 
   return orderRows.map(row => {
-    const lines = linesByOrder.get(String(row.id)) || []
     const time = String(row.order_time ?? '').slice(0, 5)
     const discount = Number(row.discount_amount ?? 0)
     const total = Number(row.total_amount ?? 0)
     const storedSubtotal = row.subtotal_amount == null ? null : Number(row.subtotal_amount)
+    const lines = normalizeLoadedOrderLines(linesByOrder.get(String(row.id)) || [], storedSubtotal)
     const subtotal =
-      storedSubtotal != null && Number.isFinite(storedSubtotal) && (storedSubtotal > 0 || !lines.length)
+      storedSubtotal != null && Number.isFinite(storedSubtotal) && (storedSubtotal > 0 || !billableOrderLines(lines).length)
         ? storedSubtotal
         : settleOrderAmounts({ lines, discount, total }).subtotal
     return {
@@ -390,9 +403,125 @@ export async function fetchOrders(tenantId: string): Promise<Order[]> {
       time,
       date: String(row.order_date ?? ''),
       paymentMethod: row.payment_method === 'bank' || row.payment_method === 'credit' ? row.payment_method : 'cash',
+      kitchenDone: row.kitchen_done === true,
       _dbId: String(row.id),
     } as Order & { _dbId?: string }
   })
+}
+
+const missingColumn = (message: string, column: string) =>
+  message.toLowerCase().includes(column.toLowerCase())
+
+async function replaceLineAddOns(tenantId: string, lineId: string, addOns: OrderLine['addOns']) {
+  const supabase = getSupabase()
+  const { error: deleteError } = await supabase.from('order_line_addons').delete().eq('order_line_id', lineId).eq('tenant_id', tenantId)
+  if (deleteError) throw deleteError
+  if (!addOns.length) return
+  const { error: addOnError } = await supabase.from('order_line_addons').insert(
+    addOns.map(a => ({
+      tenant_id: tenantId,
+      order_line_id: lineId,
+      menu_item_id: a.menuItemId ?? null,
+      name: a.name,
+      price: a.price,
+    })),
+  )
+  if (addOnError) throw addOnError
+}
+
+async function insertOrderLine(
+  tenantId: string,
+  orderDbId: string,
+  line: OrderLine,
+  index: number,
+) {
+  const supabase = getSupabase()
+  const payload = {
+    ...( /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(line.id) ? { id: line.id } : {}),
+    tenant_id: tenantId,
+    order_id: orderDbId,
+    menu_item_id: line.menuItemId,
+    name: line.name,
+    qty: line.qty,
+    unit_price: line.unitPrice,
+    line_total: orderLineGrossAmount(line),
+    sort_order: index,
+    status: isCancelledOrderLine(line) ? 'cancelled' as const : orderLineStatusFromDb(line.status) === 'served' ? 'served' as const : 'sent' as const,
+  }
+  const withStatus = await supabase.from('order_lines').insert(payload).select('id').single()
+  if (!withStatus.error) return String(withStatus.data.id)
+  if (!missingColumn(withStatus.error.message, 'status')) throw withStatus.error
+  const { status: _status, ...legacy } = payload
+  const fallback = await supabase.from('order_lines').insert(legacy).select('id').single()
+  if (fallback.error) throw fallback.error
+  return String(fallback.data.id)
+}
+
+async function syncExistingOrderLines(tenantId: string, orderDbId: string, lines: OrderLine[]) {
+  const supabase = getSupabase()
+  const withStatus = await supabase
+    .from('order_lines')
+    .select('id, status')
+    .eq('tenant_id', tenantId)
+    .eq('order_id', orderDbId)
+  let existingRows = (withStatus.data || []) as Array<{ id: string; status?: string | null }>
+  let hasStatusColumn = !withStatus.error
+  if (withStatus.error) {
+    if (!missingColumn(withStatus.error.message, 'status')) throw withStatus.error
+    const fallback = await supabase
+      .from('order_lines')
+      .select('id')
+      .eq('tenant_id', tenantId)
+      .eq('order_id', orderDbId)
+    if (fallback.error) throw fallback.error
+    existingRows = (fallback.data || []) as Array<{ id: string; status?: string | null }>
+    hasStatusColumn = false
+  }
+
+  const existingById = new Map(existingRows.map(row => [String(row.id), row]))
+  const keptIds = new Set<string>()
+
+  for (const [index, line] of lines.entries()) {
+    const existing = existingById.get(line.id)
+    const status = isCancelledOrderLine(line)
+      ? 'cancelled'
+      : orderLineStatusFromDb(existing?.status ?? line.status)
+    if (existing) {
+      const payload = {
+        menu_item_id: line.menuItemId,
+        name: line.name,
+        qty: line.qty,
+        unit_price: line.unitPrice,
+        line_total: orderLineGrossAmount(line),
+        sort_order: index,
+        ...(hasStatusColumn ? { status } : {}),
+      }
+      const { error } = await supabase.from('order_lines').update(payload).eq('id', existing.id).eq('tenant_id', tenantId)
+      if (error) throw error
+      await replaceLineAddOns(tenantId, existing.id, line.addOns)
+      keptIds.add(existing.id)
+      continue
+    }
+
+    const lineId = await insertOrderLine(tenantId, orderDbId, { ...line, status: isCancelledOrderLine(line) ? 'cancelled' : 'sent' }, index)
+    await replaceLineAddOns(tenantId, lineId, line.addOns)
+    keptIds.add(lineId)
+  }
+
+  for (const row of existingRows) {
+    if (keptIds.has(String(row.id))) continue
+    if (hasStatusColumn) {
+      const { error } = await supabase
+        .from('order_lines')
+        .update({ status: 'cancelled' })
+        .eq('id', row.id)
+        .eq('tenant_id', tenantId)
+      if (error) throw error
+    } else {
+      const { error } = await supabase.from('order_lines').delete().eq('id', row.id).eq('tenant_id', tenantId)
+      if (error) throw error
+    }
+  }
 }
 
 /** Map display order id (#1048) back to DB uuid via fetch cache helper */
@@ -435,41 +564,15 @@ export async function saveOrder(tenantId: string, order: Order, dbId?: string | 
   if (orderDbId) {
     const { error } = await supabase.from('orders').update(orderPayload).eq('id', orderDbId).eq('tenant_id', tenantId)
     if (error) throw missingDiscountColumn(error.message) ?? error
-    await supabase.from('order_lines').delete().eq('order_id', orderDbId)
+    await syncExistingOrderLines(tenantId, orderDbId, order.lines)
   } else {
     const { data, error } = await supabase.from('orders').insert(orderPayload).select('id').single()
     if (error) throw missingDiscountColumn(error.message) ?? error
-    orderDbId = data.id
-  }
-
-  for (const [index, line] of order.lines.entries()) {
-    const { data: lineRow, error: lineError } = await supabase
-      .from('order_lines')
-      .insert({
-        tenant_id: tenantId,
-        order_id: orderDbId,
-        menu_item_id: line.menuItemId,
-        name: line.name,
-        qty: line.qty,
-        unit_price: line.unitPrice,
-        line_total: orderLineAmount(line),
-        sort_order: index,
-      })
-      .select('id')
-      .single()
-    if (lineError) throw lineError
-
-    if (line.addOns.length) {
-      const { error: addOnError } = await supabase.from('order_line_addons').insert(
-        line.addOns.map(a => ({
-          tenant_id: tenantId,
-          order_line_id: lineRow.id,
-          menu_item_id: a.menuItemId ?? null,
-          name: a.name,
-          price: a.price,
-        })),
-      )
-      if (addOnError) throw addOnError
+    const createdId = String(data.id)
+    orderDbId = createdId
+    for (const [index, line] of order.lines.entries()) {
+      const lineId = await insertOrderLine(tenantId, createdId, line, index)
+      await replaceLineAddOns(tenantId, lineId, line.addOns)
     }
   }
 

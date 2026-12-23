@@ -127,6 +127,7 @@ export type Database = {
           subtotal_amount: number
           discount_amount: number
           total_amount: number
+          kitchen_done: boolean
           notes: string
           created_by: string | null
           created_at: string
@@ -145,6 +146,7 @@ export type Database = {
           subtotal_amount?: number
           discount_amount?: number
           total_amount?: number
+          kitchen_done?: boolean
           notes?: string
           created_by?: string | null
         }
@@ -160,6 +162,7 @@ export type Database = {
           qty: number
           unit_price: number
           line_total: number
+          status: 'sent' | 'served' | 'cancelled'
           sort_order: number
           created_at: string
         }
@@ -171,6 +174,7 @@ export type Database = {
           qty?: number
           unit_price?: number
           line_total?: number
+          status?: 'sent' | 'served' | 'cancelled'
           sort_order?: number
         }
         Update: Partial<Database['public']['Tables']['order_lines']['Row']>

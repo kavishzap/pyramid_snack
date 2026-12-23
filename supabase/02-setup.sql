@@ -102,6 +102,7 @@ CREATE TABLE orders (
   total_amount    NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (total_amount >= 0),
   CHECK (discount_amount <= subtotal_amount),
   CHECK (total_amount = subtotal_amount - discount_amount),
+  kitchen_done    BOOLEAN NOT NULL DEFAULT FALSE,
   notes           TEXT NOT NULL DEFAULT '',
   created_by      UUID REFERENCES auth.users(id) ON DELETE SET NULL,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -118,6 +119,7 @@ CREATE TABLE order_lines (
   qty             NUMERIC(10, 2) NOT NULL DEFAULT 1 CHECK (qty > 0),
   unit_price      NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
   line_total      NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (line_total >= 0),
+  status          TEXT NOT NULL DEFAULT 'sent' CHECK (status IN ('sent', 'served', 'cancelled')),
   sort_order      INT NOT NULL DEFAULT 0,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

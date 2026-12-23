@@ -18,12 +18,18 @@ import {
   type OrderLine,
   type OrderStatus,
   type PayMethod,
+  addOnCharge,
+  addOnServings,
+  billableOrderLines,
+  cancelledOrderLines,
   isAddOnCategory,
+  isBillableOrderLine,
+  isCancelledOrderLine,
   newId,
   orderDiscountAmount,
   orderDiscountFactor,
-  orderLineAmount,
-  orderSubtotal,
+  orderLineGrossAmount,
+  orderMoneyTotals,
   settleOrderAmounts,
 } from '@/lib/domain'
 import { isSupabaseConfigured } from '@/lib/supabase/client'
@@ -171,10 +177,10 @@ const inYearMonth = (iso: string, year: number, month?: number) => {
   if (month !== undefined && d.getMonth() !== month) return false
   return true
 }
-const orderLineTotal = (line: OrderLine) => orderLineAmount(line)
 const formatOrderLine = (line: OrderLine) => {
   const addOnText = line.addOns.length ? ` (+ ${line.addOns.map(a => a.name).join(', ')})` : ''
-  return `${line.qty}× ${line.name}${addOnText}`
+  const cancelled = isCancelledOrderLine(line) ? ' · Cancelled' : ''
+  return `${line.qty}× ${line.name}${addOnText}${cancelled}`
 }
 const normalizeOrderStatus = (value: unknown): OrderStatus => {
   const status = String(value || 'New')
@@ -190,6 +196,7 @@ const normalizeOrder = (raw: Record<string, unknown>, index: number): Order => {
       name: String(line.name ?? ''),
       qty: Number(line.qty ?? 1) || 1,
       unitPrice: Number(line.unitPrice ?? 0) || 0,
+      status: line.status === 'served' || line.status === 'cancelled' ? line.status : 'sent',
       addOns: Array.isArray(line.addOns)
         ? (line.addOns as Array<Record<string, unknown>>).map((addOn, j) => ({
             id: String(addOn.id ?? newId()),
@@ -212,6 +219,7 @@ const normalizeOrder = (raw: Record<string, unknown>, index: number): Order => {
       qty,
       unitPrice: 0,
       addOns: [],
+      status: 'sent' as const,
     }))
   }
   const tableRaw = raw.tableNumber ?? raw.table ?? 1
@@ -244,6 +252,7 @@ const normalizeOrder = (raw: Record<string, unknown>, index: number): Order => {
     paymentMethod: raw.paymentMethod === 'bank' || raw.paymentMethod === 'credit' || raw.payment_method === 'bank' || raw.payment_method === 'credit'
       ? (String(raw.paymentMethod ?? raw.payment_method) as Order['paymentMethod'])
       : 'cash',
+    kitchenDone: raw.kitchenDone === true || raw.kitchen_done === true,
   }
 }
 const sumOrders = (list: Order[]) => list.filter(o => o.status === 'Completed').reduce((sum, o) => sum + o.total, 0)
@@ -522,7 +531,7 @@ const vatPdfCells = (inclusive: number, vatOn: boolean) => {
 }
 
 function OrderAmountsCell({ order, compact = false }: { order: Order; compact?: boolean }) {
-  const { subtotal, discount, total } = settleOrderAmounts(order)
+  const { subtotal, discount, total } = orderMoneyTotals(order)
   return (
     <div className={`order-money-stack${compact ? ' compact' : ''}`}>
       <div className="muted">Subtotal {money(subtotal)}</div>
@@ -946,7 +955,7 @@ function Dashboard({ orders, expenses, purchaseAmounts = [], vatOn = false }: { 
 
   const itemCounts = orders.reduce<Record<string, number>>((acc, order) => {
     if (order.status === 'Cancelled') return acc
-    order.lines.forEach(line => {
+    billableOrderLines(order.lines).forEach(line => {
       const name = line.name.trim()
       if (!name) return
       acc[name] = (acc[name] || 0) + (Number(line.qty) || 0)
@@ -1516,6 +1525,7 @@ function Orders({
     qty: 1,
     unitPrice: defaultItem?.sellingPrice ?? 0,
     addOns: [],
+    status: 'sent',
   })
   const blank = (): Order => ({
     id: '',
@@ -1596,8 +1606,12 @@ function Orders({
   const addLine = () => setEditing(order => (order ? { ...order, lines: [...order.lines, blankLine()] } : order))
   const removeLine = (id: string) => {
     setEditing(order => {
-      if (!order || order.lines.length <= 1) return order
-      return { ...order, lines: order.lines.filter(line => line.id !== id) }
+      if (!order) return order
+      const target = order.lines.find(line => line.id === id)
+      if (!target || isCancelledOrderLine(target)) return order
+      if (billableOrderLines(order.lines).length <= 1) return order
+      if (!order.id) return { ...order, lines: order.lines.filter(line => line.id !== id) }
+      return { ...order, lines: order.lines.map(line => (line.id === id ? { ...line, status: 'cancelled' as const } : line)) }
     })
   }
 
@@ -1612,9 +1626,10 @@ function Orders({
         qty: Number(line.qty) || 0,
         unitPrice: Number(line.unitPrice) || 0,
         addOns: line.addOns.filter(a => a.name.trim()),
+        status: isCancelledOrderLine(line) ? 'cancelled' as const : (line.status === 'served' ? 'served' as const : 'sent' as const),
       }))
       .filter(line => line.name && line.qty > 0)
-    if (!lines.length) return toast('Add at least one menu item')
+    if (!billableOrderLines(lines).length) return toast('Add at least one menu item')
     const rawDiscount = Number(editing.discount) || 0
     const amounts = settleOrderAmounts({ lines, discount: rawDiscount })
     if (rawDiscount < 0) return toast('Discount cannot be negative')
@@ -1631,6 +1646,7 @@ function Orders({
       total: amounts.total,
       time: editing.time || new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
       date: String(d.get('date') || new Date().toISOString().slice(0, 10)),
+      kitchenDone: editing.kitchenDone,
     }
     try {
       const order = tenantId ? await api.saveOrder(tenantId, draft) : draft
@@ -1703,13 +1719,17 @@ function Orders({
                   <td>
                     <strong>{order.id}</strong>
                     <div className="muted">{formatExpenseDate(order.date)} · {order.time}</div>
+                    {order.status === 'New' && order.kitchenDone ? <div className="muted">Kitchen done</div> : null}
                   </td>
                   <td>{order.clientName || 'Walk-in guest'}</td>
                   <td><Table2 size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />{order.tableNumber}</td>
                   <td>
                     <div className="line-preview">
-                      {order.lines.map(line => (
+                      {billableOrderLines(order.lines).map(line => (
                         <span key={line.id} className="muted">{formatOrderLine(line)}</span>
+                      ))}
+                      {cancelledOrderLines(order.lines).map(line => (
+                        <span key={line.id} className="muted cancelled-line">{formatOrderLine(line)}</span>
                       ))}
                     </div>
                   </td>
@@ -1776,7 +1796,7 @@ function Orders({
                   <strong>Menu items</strong>
                   <button type="button" className="text-button" onClick={addLine}><Plus size={14} /> Add item</button>
                 </div>
-                {editing.lines.map((line, index) => {
+                {editing.lines.filter(isBillableOrderLine).map((line, index) => {
                   const menuItem = menu.find(m => m.id === line.menuItemId)
                   const allowAddOn = menuItem?.allowAddOn ?? false
                   const addOnOptions = menu.filter(m =>
@@ -1807,9 +1827,9 @@ function Orders({
                         <label>Unit price{company.vatRegistered ? <span className="field-hint">VAT incl.</span> : null}<input type="number" min={0} step="0.01" value={line.unitPrice} onChange={e => updateLine(line.id, { unitPrice: Number(e.target.value) })} required /></label>
                         <div className="order-line-sum">
                           <span className="muted">Line</span>
-                          <strong>{money(orderLineTotal(line))}</strong>
+                          <strong>{money(orderLineGrossAmount(line))}</strong>
                         </div>
-                        <button type="button" className="more-button" onClick={() => removeLine(line.id)} aria-label={`Remove item ${index + 1}`} disabled={editing.lines.length <= 1}><Trash2 size={16} /></button>
+                        <button type="button" className="more-button" onClick={() => removeLine(line.id)} aria-label={`Remove item ${index + 1}`} disabled={billableOrderLines(editing.lines).length <= 1}><Trash2 size={16} /></button>
                       </div>
                       {allowAddOn && (
                         <div className="order-addons">
@@ -1830,6 +1850,14 @@ function Orders({
                     </div>
                   )
                 })}
+                {cancelledOrderLines(editing.lines).length > 0 && (
+                  <div className="order-cancelled-lines">
+                    <span className="muted">Cancelled items</span>
+                    {cancelledOrderLines(editing.lines).map(line => (
+                      <div key={line.id} className="muted cancelled-line">{formatOrderLine(line)} · {money(orderLineGrossAmount(line))}</div>
+                    ))}
+                  </div>
+                )}
                 <div className="order-totals">
                   <div className="line-items-total"><span className="muted">Subtotal{company.vatRegistered ? ' (VAT incl.)' : ''}</span><strong>{money(editingSubtotal)}</strong></div>
                   <label className="order-discount-row">
@@ -2090,7 +2118,7 @@ function SalesReport({ orders, company, toast }: { orders: Order[]; company: Com
   const [downloading, setDownloading] = useState(false)
 
   const menuOptions = Array.from(
-    new Set(orders.flatMap(o => o.lines.map(l => l.name.trim()).filter(Boolean)))
+    new Set(orders.flatMap(o => billableOrderLines(o.lines).map(l => l.name.trim()).filter(Boolean)))
   ).sort((a, b) => a.localeCompare(b))
 
   const filtered = orders
@@ -2099,7 +2127,7 @@ function SalesReport({ orders, company, toast }: { orders: Order[]; company: Com
       if (to && order.date > to) return false
       if (status !== 'All' && order.status !== status) return false
       if (tableFilter && String(order.tableNumber) !== tableFilter) return false
-      if (itemFilter !== 'All' && !order.lines.some(l => l.name === itemFilter)) return false
+      if (itemFilter !== 'All' && !billableOrderLines(order.lines).some(l => l.name === itemFilter)) return false
       if (query) {
         const q = query.toLowerCase()
         const hit =
@@ -2118,11 +2146,11 @@ function SalesReport({ orders, company, toast }: { orders: Order[]; company: Com
   const cancelled = filtered.filter(o => o.status === 'Cancelled')
   const salesTotal = billable.reduce((sum, o) => sum + o.total, 0)
   const discountsTotal = billable.reduce((sum, o) => sum + orderDiscountAmount(o), 0)
-  const beforeDiscountTotal = billable.reduce((sum, o) => sum + settleOrderAmounts(o).subtotal, 0)
+  const beforeDiscountTotal = billable.reduce((sum, o) => sum + orderMoneyTotals(o).subtotal, 0)
   const salesVat = vatSplit(salesTotal, vatOn)
   const cancelledTotal = cancelled.reduce((sum, o) => sum + o.total, 0)
   const avgTicket = billable.length ? salesTotal / billable.length : 0
-  const itemsSold = billable.reduce((sum, o) => sum + o.lines.reduce((s, l) => s + (Number(l.qty) || 0), 0), 0)
+  const itemsSold = billable.reduce((sum, o) => sum + billableOrderLines(o.lines).reduce((s, l) => s + (Number(l.qty) || 0), 0), 0)
   const statusCounts = {
     New: filtered.filter(o => o.status === 'New').length,
     Completed: filtered.filter(o => o.status === 'Completed').length,
@@ -2131,11 +2159,11 @@ function SalesReport({ orders, company, toast }: { orders: Order[]; company: Com
 
   const itemBreakdown = billable.reduce<Record<string, { qty: number; revenue: number }>>((acc, order) => {
     const factor = orderDiscountFactor(order)
-    order.lines.forEach(line => {
+    billableOrderLines(order.lines).forEach(line => {
       const name = line.name.trim() || 'Untitled'
       if (!acc[name]) acc[name] = { qty: 0, revenue: 0 }
       acc[name].qty += Number(line.qty) || 0
-      acc[name].revenue += orderLineTotal(line) * factor
+      acc[name].revenue += orderLineGrossAmount(line) * factor
     })
     return acc
   }, {})
@@ -2205,7 +2233,7 @@ function SalesReport({ orders, company, toast }: { orders: Order[]; company: Com
               : ['Order', 'Date', 'Client', 'Table', 'Status', 'Subtotal', 'Discount', 'Total'],
             rightAlign: vatOn ? [5, 6, 7, 8, 9] : [5, 6, 7],
             body: filtered.map(order => {
-              const amounts = settleOrderAmounts(order)
+              const amounts = orderMoneyTotals(order)
               return [
                 order.id,
                 `${formatExpenseDate(order.date)} ${order.time}`,
@@ -2367,7 +2395,8 @@ function SalesReport({ orders, company, toast }: { orders: Order[]; company: Com
               </thead>
               <tbody>
                 {ordersPaged.slice.map(order => {
-                  const amounts = settleOrderAmounts(order)
+                  const amounts = orderMoneyTotals(order)
+                  const soldLines = billableOrderLines(order.lines)
                   return (
                   <tr key={order.id}>
                     <td>
@@ -2378,8 +2407,8 @@ function SalesReport({ orders, company, toast }: { orders: Order[]; company: Com
                     <td>{order.tableNumber}</td>
                     <td>
                       <div className="sales-items-cell">
-                        <strong>{order.lines.reduce((s, l) => s + (Number(l.qty) || 0), 0)} items</strong>
-                        <span className="muted">{order.lines.map(formatOrderLine).join(', ')}</span>
+                        <strong>{soldLines.reduce((s, l) => s + (Number(l.qty) || 0), 0)} items</strong>
+                        <span className="muted">{soldLines.map(formatOrderLine).join(', ')}</span>
                       </div>
                     </td>
                     <td>
@@ -2861,7 +2890,7 @@ function InventoryReport({ orders, menu, company, toast }: { orders: Order[]; me
   type SoldRow = { name: string; category: string; qty: number; revenue: number; orders: number; addOn: boolean }
   const soldMap = completedInRange.reduce<Record<string, SoldRow & { orderIds: Set<string> }>>((acc, order) => {
     const factor = orderDiscountFactor(order)
-    order.lines.forEach(line => {
+    billableOrderLines(order.lines).forEach(line => {
       const name = line.name.trim() || 'Untitled'
       const category = resolveCategory(name, line.menuItemId)
       const qty = Number(line.qty) || 0
@@ -2876,8 +2905,8 @@ function InventoryReport({ orders, menu, company, toast }: { orders: Order[]; me
         const addOnCategory = resolveCategory(addOnName, addOn.menuItemId)
         const addOnKey = `addon::${addOnName}`
         if (!acc[addOnKey]) acc[addOnKey] = { name: addOnName, category: addOnCategory, qty: 0, revenue: 0, orders: 0, addOn: true, orderIds: new Set() }
-        acc[addOnKey].qty += qty
-        acc[addOnKey].revenue += qty * (Number(addOn.price) || 0) * factor
+        acc[addOnKey].qty += qty * addOnServings(addOn)
+        acc[addOnKey].revenue += qty * addOnCharge(addOn) * factor
         acc[addOnKey].orderIds.add(order.id)
       })
     })
@@ -3234,7 +3263,7 @@ function Reports({ orders, expenses, purchases = [], company, toast }: { orders:
   const periodExpenses = expenses.filter(e => inPeriod(e.date))
   const periodPurchases = purchases.filter(p => inPeriod(p.date))
 
-  const periodGross = periodOrders.reduce((sum, o) => sum + orderSubtotal(o), 0)
+  const periodGross = periodOrders.reduce((sum, o) => sum + orderMoneyTotals(o).subtotal, 0)
   const periodDiscount = periodOrders.reduce((sum, o) => sum + orderDiscountAmount(o), 0)
   const revenue = salesPnl(sumOrders(periodOrders))
   const revenueBeforeDiscount = salesPnl(periodGross)

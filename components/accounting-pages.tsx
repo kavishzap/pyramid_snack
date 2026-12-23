@@ -982,7 +982,7 @@ export function CashBookPage({ books, company, toast }: { books: AccountingBooks
   const [tab, setTab] = useState<'1000' | '1010'>('1000')
   const [downloading, setDownloading] = useState(false)
   const moves = cashBook(books, tab)
-  const balance = moves.length ? moves[moves.length - 1].balance : 0
+  const balance = moves.length ? moves[0].balance : 0
   const inTotal = moves.reduce((sum, move) => sum + (Number(move.debit) || 0), 0)
   const outTotal = moves.reduce((sum, move) => sum + (Number(move.credit) || 0), 0)
   const bookLabel = tab === '1000' ? 'Cash on hand' : 'Bank'

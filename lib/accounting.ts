@@ -1,4 +1,4 @@
-import { newId, settleOrderAmounts, type Expense, type Order, type PayMethod } from '@/lib/domain'
+import { newId, orderMoneyTotals, type Expense, type Order, type PayMethod } from '@/lib/domain'
 
 export type AccountType = 'asset' | 'liability' | 'equity' | 'income' | 'expense'
 export type JournalSource = 'manual' | 'sale' | 'purchase' | 'receipt' | 'payment' | 'expense'
@@ -248,13 +248,10 @@ const cashOrBank = (accounts: GlAccount[], method: PayMethod | SettleMethod) =>
 
 export function buildSaleJournal(accounts: GlAccount[], order: Order, vatRegistered: boolean): Omit<JournalEntry, 'id' | 'number'> | null {
   if (order.status !== 'Completed') return null
-  const settled = settleOrderAmounts(order)
-  const storedTotal = roundMoney(Number(order.total) || 0)
-  // The sales report uses the amount collected on the order. Line prices can drift from that figure.
-  const useStoredTotal = storedTotal > 0 && Math.abs(storedTotal - settled.total) > 0.02
-  const subtotal = useStoredTotal ? storedTotal : settled.subtotal
-  const discount = useStoredTotal ? 0 : settled.discount
-  const net = useStoredTotal ? storedTotal : settled.total
+  const settled = orderMoneyTotals(order)
+  const subtotal = settled.subtotal
+  const discount = settled.discount
+  const net = settled.total
   if (subtotal <= 0 && net <= 0) return null
   const method = order.paymentMethod || 'cash'
   const gross = vatSplit(subtotal, vatRegistered)
@@ -490,7 +487,7 @@ export function accountLedger(books: AccountingBooks, accountId: string): Ledger
       })
     }
   }
-  return moves
+  return moves.reverse()
 }
 
 export type ReceivableRow = {

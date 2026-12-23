@@ -593,3 +593,5 @@ button { cursor: pointer; }
 .order-discount-row input{width:160px;max-width:40%}
 .order-money-stack{display:flex;flex-direction:column;gap:2px;align-items:flex-end;line-height:1.35;font-size:12px}
 .order-money-stack strong{font-size:13px}
+.cancelled-line{text-decoration:line-through;opacity:.75}
+.order-cancelled-lines{display:flex;flex-direction:column;gap:4px;margin-top:8px}
